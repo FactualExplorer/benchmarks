@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tomllib
 from collections.abc import Callable
+from importlib import import_module
 from importlib import metadata
 from pathlib import Path
 
@@ -140,6 +141,10 @@ class BackendAdapter:
     name: str = ""
     # Official PyPI package name for the backend framework.
     distribution_name: str | None = None
+    # Other PyPI distribution names providing the same backend.
+    alternate_distribution_names: tuple[str, ...] = ()
+    # Importable module exposing `__version__` when package metadata is absent.
+    module_name: str | None = None
     # PyPI package name for Keras pluggable backends (e.g., "keras-mlx").
     plugin_name: str | None = None
     # Whether the backend supports compiled execution mode.
@@ -149,6 +154,8 @@ class BackendAdapter:
         self,
         name: str | None = None,
         distribution_name: str | None = None,
+        alternate_distribution_names: tuple[str, ...] | None = None,
+        module_name: str | None = None,
         plugin_name: str | None = None,
     ) -> None:
         if name is not None:
@@ -157,12 +164,34 @@ class BackendAdapter:
             self.distribution_name = distribution_name
         elif self.distribution_name is None and self.name:
             self.distribution_name = self.name
+        if alternate_distribution_names is not None:
+            self.alternate_distribution_names = alternate_distribution_names
+        if module_name is not None:
+            self.module_name = module_name
+        elif self.module_name is None and self.name:
+            self.module_name = self.name
         if plugin_name is not None:
             self.plugin_name = plugin_name
 
     def get_backend_version(self) -> str:
-        dist_name = self.distribution_name or self.name
-        return get_package_version(dist_name) or "unknown"
+        dist_names = (
+            (self.distribution_name, *self.alternate_distribution_names)
+            if self.distribution_name
+            else self.alternate_distribution_names
+        )
+        for dist_name in dist_names:
+            version = get_package_version(dist_name)
+            if version:
+                return version
+        if self.module_name:
+            try:
+                module = import_module(self.module_name)
+                version = getattr(module, "__version__", None)
+                if version:
+                    return str(version)
+            except Exception:
+                pass
+        return "unknown"
 
     def get_plugin_version(self) -> str | None:
         if self.plugin_name is None:
@@ -215,15 +244,31 @@ class JaxAdapter(BackendAdapter):
     distribution_name = "jax"
     supports_compile = True
 
+    @staticmethod
+    def _device() -> object | None:
+        import jax
+
+        jnp = getattr(jax, "numpy", None)
+        if jnp is not None:
+            return jnp.zeros((), dtype="float32").device
+        default_dev = getattr(
+            getattr(jax, "config", None), "jax_default_device", None
+        )
+        if isinstance(default_dev, str):
+            devices = jax.devices(default_dev)
+            return devices[0] if devices else None
+        if default_dev is not None:
+            return default_dev
+        devices = jax.devices()
+        return devices[0] if devices else None
+
     def get_hardware_metadata(self) -> dict[str, object] | None:
         try:
-            import jax
-
-            devices = jax.devices()
-            if devices:
-                plat = devices[0].platform
-                kind = getattr(devices[0], "device_kind", plat)
-                # The workload runs on the default device only.
+            device = self._device()
+            if device is not None:
+                plat = device.platform
+                kind = getattr(device, "device_kind", plat)
+                # The workload runs on the active device only.
                 if plat == "tpu":
                     return {
                         "accelerator": "TPU",
@@ -250,11 +295,14 @@ class JaxAdapter(BackendAdapter):
 
     def get_device_peak_memory_gb(self) -> float | None:
         try:
-            import jax
-
-            stats = jax.devices()[0].memory_stats()
-            if stats and "peak_bytes_in_use" in stats:
-                return round(stats["peak_bytes_in_use"] / (1024**3), 4)
+            device = self._device()
+            if device is not None and getattr(device, "platform", None) in (
+                "gpu",
+                "tpu",
+            ):
+                stats = device.memory_stats()
+                if stats and "peak_bytes_in_use" in stats:
+                    return round(stats["peak_bytes_in_use"] / (1024**3), 4)
         except Exception:
             pass
         return None
@@ -287,32 +335,49 @@ class TensorFlowAdapter(BackendAdapter):
     distribution_name = "tensorflow"
     supports_compile = True
     # Other PyPI names that provide the `tensorflow` module.
-    alternate_distribution_names = ("tensorflow-cpu", "tensorflow-macos")
+    alternate_distribution_names = (
+        "tensorflow-cpu",
+        "tensorflow-macos",
+        "tf-nightly",
+    )
 
-    def get_backend_version(self) -> str:
-        for dist_name in (
-            self.distribution_name,
-            *self.alternate_distribution_names,
-        ):
-            version = get_package_version(dist_name)
-            if version:
-                return version
-        try:
-            import tensorflow as tf
+    @staticmethod
+    def _active_gpu(tf: object) -> tuple[object, str] | None:
+        if hasattr(tf.config, "list_logical_devices"):
+            if not tf.config.list_logical_devices("GPU"):
+                return None
+        if hasattr(tf.config, "get_visible_devices"):
+            gpus = tf.config.get_visible_devices("GPU")
+        else:
+            gpus = tf.config.list_physical_devices("GPU")
+        if not gpus:
+            return None
 
-            return str(tf.__version__)
-        except Exception:
-            return "unknown"
+        index = 0
+        if hasattr(tf, "zeros"):
+            placed = str(tf.zeros((), dtype="float32").device).upper()
+            _, sep, tail = placed.rpartition("DEVICE:")
+            if sep:
+                dev_type, _, raw_idx = tail.partition(":")
+                if dev_type != "GPU":
+                    return None
+                if raw_idx.isdigit():
+                    index = int(raw_idx)
+
+        if index >= len(gpus):
+            index = 0
+        return gpus[index], f"GPU:{index}"
 
     def get_hardware_metadata(self) -> dict[str, object] | None:
         try:
             import tensorflow as tf
 
-            gpus = tf.config.list_physical_devices("GPU")
-            if gpus:
-                device_name = gpus[0].name
+            active = self._active_gpu(tf)
+            if active is not None:
+                gpu, _ = active
+                device_name = gpu.name
                 try:
-                    details = tf.config.experimental.get_device_details(gpus[0])
+                    details = tf.config.experimental.get_device_details(gpu)
                     if isinstance(details, dict):
                         device_name = details.get("device_name") or device_name
                 except Exception:
@@ -340,8 +405,10 @@ class TensorFlowAdapter(BackendAdapter):
         try:
             import tensorflow as tf
 
-            if tf.config.list_physical_devices("GPU"):
-                info = tf.config.experimental.get_memory_info("GPU:0")
+            active = self._active_gpu(tf)
+            if active is not None:
+                _, logical_name = active
+                info = tf.config.experimental.get_memory_info(logical_name)
                 peak = info.get("peak") if isinstance(info, dict) else None
                 if peak is not None:
                     return round(peak / (1024**3), 4)
@@ -467,6 +534,7 @@ class MlxAdapter(BackendAdapter):
 
     name = "mlx"
     distribution_name = "mlx"
+    module_name = "mlx.core"
     plugin_name = "keras-mlx"
     supports_compile = True
 
@@ -567,10 +635,15 @@ for _adapter in (
     TensorFlowAdapter(),
     TorchAdapter(),
     MlxAdapter(),
-    BackendAdapter(name="openvino", plugin_name="keras-openvino"),
+    BackendAdapter(
+        name="openvino",
+        alternate_distribution_names=("openvino-nightly",),
+        plugin_name="keras-openvino",
+    ),
     BackendAdapter(
         name="paddle",
         distribution_name="paddlepaddle",
+        alternate_distribution_names=("paddlepaddle-gpu",),
         plugin_name="keras-paddle",
     ),
     BackendAdapter(name="numpy"),
