@@ -250,7 +250,8 @@ class JaxAdapter(BackendAdapter):
 
         jnp = getattr(jax, "numpy", None)
         if jnp is not None:
-            return jnp.zeros((), dtype="float32").device
+            devices = jnp.zeros((), dtype="float32").devices()
+            return next(iter(devices), None)
         default_dev = getattr(
             getattr(jax, "config", None), "jax_default_device", None
         )
@@ -357,16 +358,24 @@ class TensorFlowAdapter(BackendAdapter):
         if hasattr(tf, "zeros"):
             placed = str(tf.zeros((), dtype="float32").device).upper()
             _, sep, tail = placed.rpartition("DEVICE:")
-            if sep:
-                dev_type, _, raw_idx = tail.partition(":")
-                if dev_type != "GPU":
-                    return None
-                if raw_idx.isdigit():
-                    index = int(raw_idx)
+            if not sep:
+                return None
+            dev_type, _, raw_idx = tail.partition(":")
+            if dev_type != "GPU" or not raw_idx.isdigit():
+                return None
+            index = int(raw_idx)
 
-        if index >= len(gpus):
-            index = 0
-        return gpus[index], f"GPU:{index}"
+        get_logical_cfg = getattr(
+            tf.config, "get_logical_device_configuration", None
+        )
+        logical_start = 0
+        for gpu in gpus:
+            configs = get_logical_cfg(gpu) if get_logical_cfg else None
+            num_logical = len(configs) if configs else 1
+            if index < logical_start + num_logical:
+                return gpu, f"GPU:{index}"
+            logical_start += num_logical
+        return None
 
     def get_hardware_metadata(self) -> dict[str, object] | None:
         try:
