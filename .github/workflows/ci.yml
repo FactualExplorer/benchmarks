@@ -36,3 +36,4 @@ jobs:
           python-version: "3.12"
       - run: uv venv && uv pip install -e ".[test]"
       - run: uv run --no-sync pytest
+      - run: uv run --no-sync python -m keras_benchmarks.validate_results
