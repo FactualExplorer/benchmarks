@@ -50,10 +50,44 @@ def test_backend_version_helpers(monkeypatch) -> None:
         "get_package_version",
         lambda pkg: versions.get(pkg),
     )
+    monkeypatch.setitem(sys.modules, "jax", None)
     assert backend_utils.get_backend_version("paddle") == "3.0.0"
     assert backend_utils.get_backend_version("jax") == "unknown"
     assert backend_utils.get_backend_plugin_version("mlx") == "0.1.0"
     assert backend_utils.get_backend_plugin_version("jax") is None
+
+
+def test_backend_version_alternate_distributions_and_module_fallbacks(
+    monkeypatch,
+) -> None:
+    versions = {
+        "paddlepaddle-gpu": "3.0.1",
+        "openvino-nightly": "2026.6.0.dev1",
+        "tf-nightly": "2.21.0.dev2",
+    }
+    monkeypatch.setattr(
+        backend_utils,
+        "get_package_version",
+        lambda pkg: versions.get(pkg),
+    )
+    assert backend_utils.get_backend_version("paddle") == "3.0.1"
+    assert backend_utils.get_backend_version("openvino") == "2026.6.0.dev1"
+    assert backend_utils.get_backend_version("tensorflow") == "2.21.0.dev2"
+
+    versions.clear()
+    fake_torch = types.ModuleType("torch")
+    fake_torch.__version__ = "2.15.0+cu128"
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    assert backend_utils.get_backend_version("torch") == "2.15.0+cu128"
+
+    # Top-level `mlx` has no `__version__`; `mlx.core` carries it.
+    mlx_pkg = types.ModuleType("mlx")
+    mlx_core = types.ModuleType("mlx.core")
+    mlx_core.__version__ = "0.32.5"
+    mlx_pkg.core = mlx_core
+    monkeypatch.setitem(sys.modules, "mlx", mlx_pkg)
+    monkeypatch.setitem(sys.modules, "mlx.core", mlx_core)
+    assert backend_utils.get_backend_version("mlx") == "0.32.5"
 
 
 def test_hardware_metadata_cpu_fields() -> None:
@@ -383,6 +417,70 @@ def test_jax_hardware_metadata_counts_the_device_in_use(monkeypatch) -> None:
     }
 
 
+def test_jax_forced_cpu_and_selected_gpu_device(monkeypatch) -> None:
+    class _FakeDevice:
+        def __init__(self, platform, device_kind, memory_stats):
+            self.platform = platform
+            self.device_kind = device_kind
+            self.memory_stats = memory_stats
+
+    gpu0 = _FakeDevice(
+        platform="gpu",
+        device_kind="GPU 0",
+        memory_stats=lambda: (_ for _ in ()).throw(
+            AssertionError("unused GPU 0 memory_stats should not be read")
+        ),
+    )
+    gpu1 = _FakeDevice(
+        platform="gpu",
+        device_kind="GPU 1",
+        memory_stats=lambda: {"peak_bytes_in_use": 2 * (1024**3)},
+    )
+    cpu0 = _FakeDevice(
+        platform="cpu",
+        device_kind="cpu",
+        memory_stats=lambda: {"peak_bytes_in_use": 512 * (1024**2)},
+    )
+    active = {"device": cpu0}
+    fake_jax = types.ModuleType("jax")
+    fake_jax.devices = lambda backend=None: (
+        [cpu0] if backend == "cpu" else [gpu0, gpu1]
+    )
+    fake_jax.numpy = types.SimpleNamespace(
+        zeros=lambda _shape, dtype="float32": types.SimpleNamespace(
+            # Older JAX exposed `.device()` as a method rather than a property.
+            device=lambda: active["device"],
+            devices=lambda: {active["device"]},
+            dtype=dtype,
+        )
+    )
+    monkeypatch.setitem(sys.modules, "jax", fake_jax)
+
+    assert backend_utils.JaxAdapter._device() is cpu0
+    assert backend_utils.get_hardware_metadata("jax")["accelerator"] == "CPU"
+    assert backend_utils.get_device_peak_memory_gb("jax") is None
+
+    active["device"] = gpu1
+    assert backend_utils.JaxAdapter._device() is gpu1
+    assert backend_utils.get_hardware_metadata("jax") == {
+        "accelerator": "GPU",
+        "device_name": "GPU 1",
+        "num_chips": 1,
+        "topology": "1x1",
+    }
+    assert backend_utils.get_device_peak_memory_gb("jax") == 2.0
+
+    # Fallback when `jax.numpy` is absent and `jax_default_device` is set.
+    delattr(fake_jax, "numpy")
+    fake_jax.config = types.SimpleNamespace(jax_default_device="cpu")
+    assert backend_utils.get_hardware_metadata("jax")["accelerator"] == "CPU"
+    assert backend_utils.get_device_peak_memory_gb("jax") is None
+
+    fake_jax.config.jax_default_device = gpu1
+    assert backend_utils.get_hardware_metadata("jax")["device_name"] == "GPU 1"
+    assert backend_utils.get_device_peak_memory_gb("jax") == 2.0
+
+
 def test_tensorflow_version_falls_back_to_other_distributions(
     monkeypatch,
 ) -> None:
@@ -454,6 +552,121 @@ def test_tensorflow_gpu_peak_memory_gb(monkeypatch) -> None:
     assert backend_utils.get_device_peak_memory_gb("tensorflow") == round(
         peak_bytes / (1024**3), 4
     )
+
+
+def test_tensorflow_forced_cpu_and_selected_gpu_device(monkeypatch) -> None:
+    gpus = [
+        types.SimpleNamespace(name=f"/physical_device:GPU:{i}") for i in (0, 1)
+    ]
+    state = {
+        "logical_gpus": [
+            types.SimpleNamespace(name=f"/device:GPU:{i}") for i in (0, 1)
+        ],
+        "placed_device": "/job:localhost/replica:0/task:0/device:CPU:0",
+    }
+    fake_tf = types.ModuleType("tensorflow")
+    fake_tf.zeros = lambda _shape, dtype="float32": types.SimpleNamespace(
+        device=state["placed_device"], dtype=dtype
+    )
+    fake_tf.config = types.SimpleNamespace(
+        list_physical_devices=lambda kind: gpus if kind == "GPU" else [],
+        get_visible_devices=lambda kind: gpus if kind == "GPU" else [],
+        list_logical_devices=lambda kind: (
+            state["logical_gpus"] if kind == "GPU" else []
+        ),
+        experimental=types.SimpleNamespace(
+            get_device_details=lambda dev: {
+                "device_name": f"Card {dev.name.rsplit(':', 1)[-1]}"
+            },
+            get_memory_info=lambda dev: (
+                {"peak": 3 * (1024**3)}
+                if dev == "GPU:1"
+                else (_ for _ in ()).throw(
+                    AssertionError(f"unexpected memory query on {dev}")
+                )
+            ),
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "tensorflow", fake_tf)
+
+    # Physical GPUs exist, but placement is forced onto CPU.
+    assert (
+        backend_utils.get_hardware_metadata("tensorflow")["accelerator"]
+        == "CPU"
+    )
+    assert backend_utils.get_device_peak_memory_gb("tensorflow") is None
+
+    # Placement targets GPU:1 specifically.
+    state["placed_device"] = "/job:localhost/replica:0/task:0/device:GPU:1"
+    assert backend_utils.get_hardware_metadata("tensorflow") == {
+        "accelerator": "GPU",
+        "device_name": "Card 1",
+        "num_chips": 1,
+        "topology": "1x1",
+    }
+    assert backend_utils.get_device_peak_memory_gb("tensorflow") == 3.0
+
+    # GPUs hidden via `set_visible_devices([], "GPU")`.
+    state["logical_gpus"] = []
+    assert (
+        backend_utils.get_hardware_metadata("tensorflow")["accelerator"]
+        == "CPU"
+    )
+    assert backend_utils.get_device_peak_memory_gb("tensorflow") is None
+
+
+def test_tensorflow_split_logical_gpus_map_to_physical_gpu(
+    monkeypatch,
+) -> None:
+    gpus = [
+        types.SimpleNamespace(name=f"/physical_device:GPU:{i}") for i in (0, 1)
+    ]
+    state = {
+        "placed_device": "/job:localhost/replica:0/task:0/device:GPU:2",
+    }
+    fake_tf = types.ModuleType("tensorflow")
+    fake_tf.zeros = lambda _shape, dtype="float32": types.SimpleNamespace(
+        device=state["placed_device"], dtype=dtype
+    )
+    fake_tf.config = types.SimpleNamespace(
+        list_physical_devices=lambda kind: gpus if kind == "GPU" else [],
+        get_visible_devices=lambda kind: gpus if kind == "GPU" else [],
+        list_logical_devices=lambda kind: (
+            [types.SimpleNamespace(name=f"/device:GPU:{i}") for i in range(4)]
+            if kind == "GPU"
+            else []
+        ),
+        get_logical_device_configuration=lambda _dev: [object(), object()],
+        experimental=types.SimpleNamespace(
+            get_device_details=lambda dev: {
+                "device_name": f"Card {dev.name.rsplit(':', 1)[-1]}"
+            },
+            get_memory_info=lambda dev: (
+                {"peak": 4 * (1024**3)}
+                if dev == "GPU:2"
+                else (_ for _ in ()).throw(
+                    AssertionError(f"unexpected memory query on {dev}")
+                )
+            ),
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "tensorflow", fake_tf)
+
+    assert backend_utils.get_hardware_metadata("tensorflow") == {
+        "accelerator": "GPU",
+        "device_name": "Card 1",
+        "num_chips": 1,
+        "topology": "1x1",
+    }
+    assert backend_utils.get_device_peak_memory_gb("tensorflow") == 4.0
+
+    # Out-of-range logical GPU index does not guess GPU:0.
+    state["placed_device"] = "/job:localhost/replica:0/task:0/device:GPU:4"
+    assert (
+        backend_utils.get_hardware_metadata("tensorflow")["accelerator"]
+        == "CPU"
+    )
+    assert backend_utils.get_device_peak_memory_gb("tensorflow") is None
 
 
 def test_mlx_hardware_metadata_darwin_gpu(monkeypatch) -> None:
