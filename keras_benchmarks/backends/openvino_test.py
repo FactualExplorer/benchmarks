@@ -1,9 +1,12 @@
+import importlib.util
+import json
 import sys
 import types
 
 import pytest
 
 from keras_benchmarks import backend_utils
+from keras_benchmarks import run
 from keras_benchmarks.backends import base
 
 
@@ -106,3 +109,40 @@ def test_openvino_launch_and_sync_materialize_once(monkeypatch) -> None:
     # Already backed by a Constant node, so the trailing sync does not rerun.
     backend_utils.sync_backend("openvino", nested)
     assert eval_calls == 1
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("keras_openvino") is None,
+    reason="needs keras-openvino",
+)
+def test_openvino_end_to_end_compiled_and_eager(tmp_path) -> None:
+    for mode in ("compiled", "eager"):
+        exit_code = run.main(
+            [
+                "--backend",
+                "openvino",
+                "--model",
+                "mlp",
+                "--compile-mode",
+                mode,
+                "--batch-size",
+                "4",
+                "--num-repeats",
+                "1",
+                "--steps-per-repeat",
+                "2",
+                "--results-dir",
+                str(tmp_path / mode),
+            ]
+        )
+        assert exit_code == 0
+
+    (compiled_file,) = (tmp_path / "compiled").rglob("*.json")
+    (eager_file,) = (tmp_path / "eager").rglob("*.json")
+    compiled = json.loads(compiled_file.read_text(encoding="utf-8"))
+    eager = json.loads(eager_file.read_text(encoding="utf-8"))
+    assert compiled["compile_mode"] == "compiled"
+    assert compiled["compile_time_s"] > 0.0
+    assert compiled["backend_plugin_version"] is not None
+    assert eager["compile_mode"] == "eager"
+    assert "compile_time_s" not in eager
